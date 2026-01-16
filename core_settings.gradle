@@ -90,6 +90,9 @@ project(modulePrefix + 'lib-decoder-opus').projectDir = new File(rootDir, 'libra
 include modulePrefix + 'lib-decoder-vp9'
 project(modulePrefix + 'lib-decoder-vp9').projectDir = new File(rootDir, 'libraries/decoder_vp9')
 
+include modulePrefix + 'lib-decoder-vp9-alpha'
+project(modulePrefix + 'lib-decoder-vp9-alpha').projectDir = new File(rootDir, 'libraries/decoder_vp9_alpha')
+
 include modulePrefix + 'lib-extractor'
 project(modulePrefix + 'lib-extractor').projectDir = new File(rootDir, 'libraries/extractor')
 
