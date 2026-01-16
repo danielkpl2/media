@@ -197,16 +197,44 @@ public final class Vp9AlphaDecoder
 
   // ============================================================================
   // File-based decoding methods (uses FFmpeg demuxer for proper WebM alpha support)
-  // These are static methods that can be called without creating a full ExoPlayer decoder
+  // These methods bypass ExoPlayer's demuxer to properly extract VP9 alpha from WebM
   // ============================================================================
 
-  /** Load a file using FFmpeg's demuxer (required for WebM alpha support). */
-  public static native int nativeLoadFile(long context, String filePath);
+  /**
+   * Initialize a decoder context from a file path using FFmpeg's demuxer.
+   *
+   * <p>This bypasses ExoPlayer's MatroskaExtractor which doesn't support VP9 alpha.
+   * Use this for direct file-based playback with proper alpha support.
+   *
+   * @param filePath Path to the WebM file
+   * @return Decoder context handle, or 0 on failure
+   */
+  public static native long nativeInitFromFile(String filePath);
 
-  /** Decode the next frame from the loaded file. Returns 0 on success, 1 on EOF, -1 on error. */
+  /**
+   * Decode the next frame from a file-based context.
+   * Does not copy to a buffer - use nativeCopyFrameToBuffer to retrieve data.
+   *
+   * @param context The context from nativeInitFromFile
+   * @return 0 on success, 1 on EOF, -1 on error
+   */
   public static native int nativeDecodeNextFrame(long context);
 
-  /** Seek to the start of the file for looping. */
+  /**
+   * Decode the next frame and copy it to the output buffer.
+   *
+   * @param context The context from nativeInitFromFile
+   * @param outputBuffer The output buffer to fill
+   * @return 0 on success, 1 on EOF, -1 on error
+   */
+  public static native int nativeDecodeNextFrameToBuffer(long context, VideoDecoderOutputBufferYuva outputBuffer);
+
+  /**
+   * Seek to the beginning of the file for looping.
+   *
+   * @param context The context from nativeInitFromFile
+   * @return 0 on success, -1 on error
+   */
   public static native int nativeSeekToStart(long context);
 
   /** Get the video width after loading. */
@@ -221,7 +249,7 @@ public final class Vp9AlphaDecoder
   /** Get the frame rate. */
   public static native double nativeGetFrameRate(long context);
 
-  /** Check if the current frame has alpha. */
+  /** Check if the loaded video has alpha. */
   public static native boolean nativeHasAlpha(long context);
 
   /** Copy the current frame to ByteBuffers. */

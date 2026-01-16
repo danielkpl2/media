@@ -788,3 +788,275 @@ DECODER_FUNC(void, nativeCopyFrameToBuffer, jlong jContext,
         }
     }
 }
+
+//==============================================================================
+// File-based demuxing functions (bypass ExoPlayer's MatroskaExtractor)
+// These use FFmpeg's libavformat to properly extract VP9 alpha from WebM
+//==============================================================================
+
+DECODER_FUNC(jlong, nativeInitFromFile, jstring jPath) {
+    const char* path = env->GetStringUTFChars(jPath, nullptr);
+    if (!path) {
+        LOGE("Failed to get file path");
+        return 0;
+    }
+    
+    LOGI("nativeInitFromFile: %s", path);
+    
+    auto* ctx = new DecoderContext();
+    ctx->useFileMode = true;
+    
+    // Open input file
+    int ret = avformat_open_input(&ctx->formatCtx, path, nullptr, nullptr);
+    env->ReleaseStringUTFChars(jPath, path);
+    
+    if (ret < 0) {
+        char err[AV_ERROR_MAX_STRING_SIZE];
+        av_strerror(ret, err, sizeof(err));
+        LOGE("Failed to open file: %s", err);
+        ctx->lastError = std::string("Failed to open file: ") + err;
+        delete ctx;
+        return 0;
+    }
+    
+    // Find stream info
+    ret = avformat_find_stream_info(ctx->formatCtx, nullptr);
+    if (ret < 0) {
+        LOGE("Failed to find stream info");
+        delete ctx;
+        return 0;
+    }
+    
+    // Find video stream
+    for (unsigned i = 0; i < ctx->formatCtx->nb_streams; i++) {
+        if (ctx->formatCtx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            ctx->videoStreamIndex = i;
+            break;
+        }
+    }
+    
+    if (ctx->videoStreamIndex < 0) {
+        LOGE("No video stream found");
+        delete ctx;
+        return 0;
+    }
+    
+    AVCodecParameters* codecpar = ctx->formatCtx->streams[ctx->videoStreamIndex]->codecpar;
+    
+    // Use libvpx-vp9 decoder for alpha support
+    const AVCodec* codec = avcodec_find_decoder_by_name("libvpx-vp9");
+    if (!codec) {
+        codec = avcodec_find_decoder(codecpar->codec_id);
+    }
+    
+    if (!codec) {
+        LOGE("VP9 decoder not found");
+        delete ctx;
+        return 0;
+    }
+    
+    LOGI("Using decoder: %s", codec->name);
+    
+    ctx->codecCtx = avcodec_alloc_context3(codec);
+    avcodec_parameters_to_context(ctx->codecCtx, codecpar);
+    
+    // Set threading
+    ctx->codecCtx->thread_count = 4;
+    ctx->codecCtx->thread_type = FF_THREAD_FRAME;
+    
+    ret = avcodec_open2(ctx->codecCtx, codec, nullptr);
+    if (ret < 0) {
+        char err[AV_ERROR_MAX_STRING_SIZE];
+        av_strerror(ret, err, sizeof(err));
+        LOGE("Failed to open codec: %s", err);
+        delete ctx;
+        return 0;
+    }
+    
+    ctx->frame = av_frame_alloc();
+    ctx->packet = av_packet_alloc();
+    
+    // Get frame rate
+    AVRational fr = ctx->formatCtx->streams[ctx->videoStreamIndex]->avg_frame_rate;
+    if (fr.num > 0 && fr.den > 0) {
+        ctx->frameRate = av_q2d(fr);
+    }
+    
+    // Get duration and estimate total frames
+    if (ctx->formatCtx->duration > 0) {
+        double durationSec = ctx->formatCtx->duration / (double)AV_TIME_BASE;
+        ctx->totalFrames = (int)(durationSec * ctx->frameRate);
+    }
+    
+    // Decode first frame to get format info
+    while (av_read_frame(ctx->formatCtx, ctx->packet) >= 0) {
+        if (ctx->packet->stream_index == ctx->videoStreamIndex) {
+            ret = avcodec_send_packet(ctx->codecCtx, ctx->packet);
+            if (ret >= 0) {
+                ret = avcodec_receive_frame(ctx->codecCtx, ctx->frame);
+                if (ret >= 0) {
+                    ctx->width = ctx->frame->width;
+                    ctx->height = ctx->frame->height;
+                    ctx->hasAlpha = (ctx->frame->format == AV_PIX_FMT_YUVA420P);
+                    
+                    LOGI("First frame: %dx%d, format=%d (YUVA420P=%d), hasAlpha=%d",
+                         ctx->width, ctx->height, ctx->frame->format,
+                         AV_PIX_FMT_YUVA420P, ctx->hasAlpha);
+                    LOGI("  linesize: [%d, %d, %d, %d]",
+                         ctx->frame->linesize[0], ctx->frame->linesize[1],
+                         ctx->frame->linesize[2], ctx->frame->linesize[3]);
+                    break;
+                }
+            }
+        }
+        av_packet_unref(ctx->packet);
+    }
+    
+    // Seek back to beginning
+    av_seek_frame(ctx->formatCtx, ctx->videoStreamIndex, 0, AVSEEK_FLAG_BACKWARD);
+    avcodec_flush_buffers(ctx->codecCtx);
+    
+    LOGI("File mode initialized: %dx%d, %.2f fps, %d frames, hasAlpha=%d",
+         ctx->width, ctx->height, ctx->frameRate, ctx->totalFrames, ctx->hasAlpha);
+    
+    return reinterpret_cast<jlong>(ctx);
+}
+
+DECODER_FUNC(jint, nativeDecodeNextFrameToBuffer, jlong jContext, jobject jOutputBuffer) {
+    auto* ctx = reinterpret_cast<DecoderContext*>(jContext);
+    if (!ctx || !ctx->useFileMode || !ctx->formatCtx) {
+        return -1;
+    }
+    
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    
+    // Read packets until we get a frame
+    while (true) {
+        int ret = avcodec_receive_frame(ctx->codecCtx, ctx->frame);
+        if (ret == 0) {
+            // Got a frame
+            ctx->width = ctx->frame->width;
+            ctx->height = ctx->frame->height;
+            ctx->hasAlpha = (ctx->frame->format == AV_PIX_FMT_YUVA420P);
+            
+            // If output buffer provided, fill it
+            if (jOutputBuffer != nullptr) {
+                int outputMode = env->GetIntField(jOutputBuffer, outputModeField);
+                
+                if (outputMode == kOutputModeYuv) {
+                    int width = ctx->frame->width;
+                    int height = ctx->frame->height;
+                    int uvWidth = (width + 1) / 2;
+                    int uvHeight = (height + 1) / 2;
+                    
+                    // Use PACKED strides for GL texture upload compatibility
+                    // GL expects width bytes per row, not FFmpeg's padded linesize
+                    int packedYStride = width;
+                    int packedUvStride = uvWidth;
+                    int packedAStride = width;
+                    
+                    // Initialize YUVA output buffer with packed strides
+                    jboolean initResult = env->CallBooleanMethod(
+                        jOutputBuffer, initForYuvaFrameMethod,
+                        width, height, packedYStride, packedUvStride, packedAStride, 0);
+                    
+                    if (!initResult) {
+                        ctx->lastError = "Failed to initialize YUVA buffer";
+                        return -1;
+                    }
+                    
+                    // Get plane buffers
+                    jobjectArray yuvPlanes = (jobjectArray)env->GetObjectField(jOutputBuffer, yuvPlanesField);
+                    jobject alphaPlane = env->GetObjectField(jOutputBuffer, alphaPlaneField);
+                    
+                    if (yuvPlanes && env->GetArrayLength(yuvPlanes) >= 3) {
+                        jobject yPlane = env->GetObjectArrayElement(yuvPlanes, 0);
+                        jobject uPlane = env->GetObjectArrayElement(yuvPlanes, 1);
+                        jobject vPlane = env->GetObjectArrayElement(yuvPlanes, 2);
+                        
+                        // Copy Y - pack data by removing FFmpeg padding
+                        if (yPlane) {
+                            uint8_t* dst = static_cast<uint8_t*>(env->GetDirectBufferAddress(yPlane));
+                            if (dst) {
+                                for (int y = 0; y < height; y++) {
+                                    memcpy(dst + y * packedYStride,
+                                           ctx->frame->data[0] + y * ctx->frame->linesize[0],
+                                           width);
+                                }
+                            }
+                        }
+                        
+                        // Copy U - pack data
+                        if (uPlane) {
+                            uint8_t* dst = static_cast<uint8_t*>(env->GetDirectBufferAddress(uPlane));
+                            if (dst) {
+                                for (int y = 0; y < uvHeight; y++) {
+                                    memcpy(dst + y * packedUvStride,
+                                           ctx->frame->data[1] + y * ctx->frame->linesize[1],
+                                           uvWidth);
+                                }
+                            }
+                        }
+                        
+                        // Copy V - pack data
+                        if (vPlane) {
+                            uint8_t* dst = static_cast<uint8_t*>(env->GetDirectBufferAddress(vPlane));
+                            if (dst) {
+                                for (int y = 0; y < uvHeight; y++) {
+                                    memcpy(dst + y * packedUvStride,
+                                           ctx->frame->data[2] + y * ctx->frame->linesize[2],
+                                           uvWidth);
+                                }
+                            }
+                        }
+                        
+                        // Copy Alpha - pack data
+                        if (alphaPlane) {
+                            uint8_t* dst = static_cast<uint8_t*>(env->GetDirectBufferAddress(alphaPlane));
+                            if (dst) {
+                                if (ctx->hasAlpha && ctx->frame->data[3]) {
+                                    for (int y = 0; y < height; y++) {
+                                        memcpy(dst + y * packedAStride,
+                                               ctx->frame->data[3] + y * ctx->frame->linesize[3],
+                                               width);
+                                    }
+                                } else {
+                                    memset(dst, 255, packedAStride * height);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            
+            return 0; // Success
+        }
+        
+        if (ret == AVERROR_EOF) {
+            return 1; // End of file
+        }
+        
+        if (ret != AVERROR(EAGAIN)) {
+            char err[AV_ERROR_MAX_STRING_SIZE];
+            av_strerror(ret, err, sizeof(err));
+            ctx->lastError = std::string("Receive frame failed: ") + err;
+            return -1;
+        }
+        
+        // Need more packets
+        int readRet = av_read_frame(ctx->formatCtx, ctx->packet);
+        if (readRet < 0) {
+            if (readRet == AVERROR_EOF) {
+                // Flush decoder
+                avcodec_send_packet(ctx->codecCtx, nullptr);
+                continue;
+            }
+            return 1; // End of file or error
+        }
+        
+        if (ctx->packet->stream_index == ctx->videoStreamIndex) {
+            avcodec_send_packet(ctx->codecCtx, ctx->packet);
+        }
+        av_packet_unref(ctx->packet);
+    }
+}
