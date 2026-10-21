@@ -260,6 +260,7 @@ public class MatroskaExtractor implements Extractor {
   private static final int ID_PROJECTION_POSE_PITCH = 0x7674;
   private static final int ID_PROJECTION_POSE_ROLL = 0x7675;
   private static final int ID_STEREO_MODE = 0x53B8;
+  private static final int ID_ALPHA_MODE = 0x53C0;
   private static final int ID_COLOUR = 0x55B0;
   private static final int ID_COLOUR_RANGE = 0x55B9;
   private static final int ID_COLOUR_BITS_PER_CHANNEL = 0x55B2;
@@ -284,6 +285,12 @@ public class MatroskaExtractor implements Extractor {
    * https://www.webmproject.org/docs/container/.
    */
   private static final int BLOCK_ADDITIONAL_ID_VP9_ITU_T_35 = 4;
+
+  /**
+   * BlockAddID value for the alpha channel of a VP8 or VP9 track with AlphaMode 1, coded as a
+   * separate frame of the same codec. See also https://www.webmproject.org/docs/container/.
+   */
+  private static final int BLOCK_ADDITIONAL_ID_VPX_ALPHA = 1;
 
   /**
    * BlockAddIdType value for Dolby Vision configuration with profile <= 7. See also
@@ -706,6 +713,7 @@ public class MatroskaExtractor implements Extractor {
       case ID_CUE_TRACK:
       case ID_REFERENCE_BLOCK:
       case ID_STEREO_MODE:
+      case ID_ALPHA_MODE:
       case ID_COLOUR_BITS_PER_CHANNEL:
       case ID_COLOUR_RANGE:
       case ID_COLOUR_TRANSFER:
@@ -1246,6 +1254,9 @@ public class MatroskaExtractor implements Extractor {
             break;
         }
         break;
+      case ID_ALPHA_MODE:
+        getCurrentTrack(id).alphaMode = (int) value;
+        break;
       case ID_COLOUR_PRIMARIES:
         assertInTrackEntry(id);
         currentTrack.hasColorInfo = true;
@@ -1613,8 +1624,12 @@ public class MatroskaExtractor implements Extractor {
   protected void handleBlockAdditionalData(
       Track track, int blockAdditionalId, ExtractorInput input, int contentSize)
       throws IOException {
-    if (blockAdditionalId == BLOCK_ADDITIONAL_ID_VP9_ITU_T_35
-        && CODEC_ID_VP9.equals(track.codecId)) {
+    boolean keep =
+        track.hasVpxAlpha()
+            ? blockAdditionalId == BLOCK_ADDITIONAL_ID_VPX_ALPHA
+            : blockAdditionalId == BLOCK_ADDITIONAL_ID_VP9_ITU_T_35
+                && CODEC_ID_VP9.equals(track.codecId);
+    if (keep) {
       supplementalData.reset(contentSize);
       input.readFully(supplementalData.getData(), 0, contentSize);
     } else {
@@ -2253,6 +2268,7 @@ public class MatroskaExtractor implements Extractor {
     public float projectionPoseRoll = 0f;
     public byte @MonotonicNonNull [] projectionData = null;
     public @C.StereoMode int stereoMode = Format.NO_VALUE;
+    public int alphaMode;
     public boolean hasColorInfo = false;
     public @C.ColorSpace int colorSpace = Format.NO_VALUE;
     public @C.ColorTransfer int colorTransfer = Format.NO_VALUE;
@@ -2629,7 +2645,20 @@ public class MatroskaExtractor implements Extractor {
         // size will be 0.
         return isBlockGroup;
       }
+      // Muxers such as FFmpeg's write AlphaMode without MaxBlockAdditionID. The alpha frames come
+      // in BlockAdditions, which only a BlockGroup can carry.
+      if (hasVpxAlpha() && isBlockGroup) {
+        return true;
+      }
       return maxBlockAdditionId > 0;
+    }
+
+    /**
+     * Returns whether this is a VP8 or VP9 track whose BlockAdditions with BlockAddID 1 carry its
+     * alpha channel.
+     */
+    private boolean hasVpxAlpha() {
+      return alphaMode == 1 && (CODEC_ID_VP8.equals(codecId) || CODEC_ID_VP9.equals(codecId));
     }
 
     /** Returns the HDR Static Info as defined in CTA-861.3. */

@@ -160,16 +160,10 @@ public class Vp9AlphaVideoRenderer extends DecoderVideoRenderer {
   @Override
   protected void renderOutputBufferToSurface(VideoDecoderOutputBuffer outputBuffer, Surface surface)
       throws Vp9AlphaDecoderException {
-    if (decoder == null) {
-      throw new Vp9AlphaDecoderException(
-          "Failed to render output buffer to surface: decoder is not initialized.");
-    }
-    if (!(outputBuffer instanceof VideoDecoderOutputBufferYuva)) {
-      throw new Vp9AlphaDecoderException(
-          "Output buffer is not a VideoDecoderOutputBufferYuva instance.");
-    }
-    decoder.renderToSurface((VideoDecoderOutputBufferYuva) outputBuffer, surface);
     outputBuffer.release();
+    throw new Vp9AlphaDecoderException(
+        "A Surface can't show the alpha channel: set a Vp9AlphaTextureView as the video output"
+            + " with MSG_SET_VIDEO_OUTPUT.");
   }
 
   @Override

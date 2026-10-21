@@ -17,10 +17,11 @@ package androidx.media3.decoder.vp9alpha;
 
 import static androidx.annotation.VisibleForTesting.PACKAGE_PRIVATE;
 
-import android.view.Surface;
 import androidx.annotation.Nullable;
 import androidx.annotation.VisibleForTesting;
 import androidx.media3.common.C;
+import androidx.media3.common.ColorInfo;
+import androidx.media3.common.Format;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.common.util.Util;
 import androidx.media3.decoder.DecoderInputBuffer;
@@ -39,10 +40,10 @@ import java.nio.ByteBuffer;
 public final class Vp9AlphaDecoder
     extends SimpleDecoder<DecoderInputBuffer, VideoDecoderOutputBufferYuva, Vp9AlphaDecoderException> {
 
-  // Error codes from native layer
+  // Return codes from the native layer
   private static final int NO_ERROR = 0;
+  private static final int NO_FRAME = 1;
   private static final int DECODE_ERROR = -1;
-  private static final int INIT_ERROR = -2;
 
   private final long decoderContext;
   private volatile @C.VideoOutputMode int outputMode;
@@ -89,15 +90,6 @@ public final class Vp9AlphaDecoder
   }
 
   @Override
-  protected void releaseOutputBuffer(VideoDecoderOutputBufferYuva outputBuffer) {
-    // Release native frame reference if using surface mode
-    if (outputMode == C.VIDEO_OUTPUT_MODE_SURFACE_YUV && !outputBuffer.shouldBeSkipped) {
-      nativeReleaseFrame(decoderContext, outputBuffer);
-    }
-    super.releaseOutputBuffer(outputBuffer);
-  }
-
-  @Override
   protected Vp9AlphaDecoderException createUnexpectedDecodeException(Throwable error) {
     return new Vp9AlphaDecoderException("Unexpected decode error", error);
   }
@@ -108,33 +100,69 @@ public final class Vp9AlphaDecoder
       DecoderInputBuffer inputBuffer,
       VideoDecoderOutputBufferYuva outputBuffer,
       boolean reset) {
+    if (reset) {
+      nativeFlush(decoderContext);
+    }
 
     ByteBuffer inputData = Util.castNonNull(inputBuffer.data);
     int inputSize = inputData.limit();
 
-    // Send packet to decoder
-    long result = nativeDecode(decoderContext, inputData, inputSize);
-    if (result != NO_ERROR) {
+    // The alpha frame, from the WebM BlockAdditional (BlockAddID 1) the extractor attaches.
+    // Supplemental data is a heap buffer, so it goes over as its backing array.
+    @Nullable byte[] alphaData = null;
+    int alphaOffset = 0;
+    int alphaSize = 0;
+    @Nullable ByteBuffer supplementalData = inputBuffer.supplementalData;
+    if (inputBuffer.hasSupplementalData()
+        && supplementalData != null
+        && supplementalData.hasArray()
+        && supplementalData.remaining() > 0) {
+      alphaData = supplementalData.array();
+      alphaOffset = supplementalData.arrayOffset() + supplementalData.position();
+      alphaSize = supplementalData.remaining();
+    }
+
+    // libvpx returns at most one frame per packet, which has to be taken even when it won't be
+    // shown, or the next packet is refused.
+    int result =
+        nativeDecode(decoderContext, inputData, inputSize, alphaData, alphaOffset, alphaSize);
+    if (result == DECODE_ERROR) {
       return new Vp9AlphaDecoderException("Decode error: " + nativeGetErrorMessage(decoderContext));
     }
-
-    // Get the decoded frame
-    if (isAtLeastOutputStartTimeUs(inputBuffer.timeUs)) {
-      outputBuffer.init(inputBuffer.timeUs, outputMode, /* supplementalData= */ null);
-      int getFrameResult = nativeGetFrame(decoderContext, outputBuffer);
-      if (getFrameResult == 1) {
-        // No frame available yet (buffering)
-        outputBuffer.shouldBeSkipped = true;
-      } else if (getFrameResult < 0) {
-        return new Vp9AlphaDecoderException(
-            "Buffer initialization failed: " + nativeGetErrorMessage(decoderContext));
-      }
-      outputBuffer.format = inputBuffer.format;
-    } else {
+    if (result == NO_FRAME || !isAtLeastOutputStartTimeUs(inputBuffer.timeUs)) {
       outputBuffer.shouldBeSkipped = true;
+      return null;
     }
 
+    outputBuffer.init(inputBuffer.timeUs, outputMode, /* supplementalData= */ null);
+    if (outputMode == C.VIDEO_OUTPUT_MODE_YUV
+        && nativeCopyFrame(decoderContext, outputBuffer) != NO_ERROR) {
+      return new Vp9AlphaDecoderException(
+          "Buffer initialization failed: " + nativeGetErrorMessage(decoderContext));
+    }
+    if (outputBuffer.colorspace == VideoDecoderOutputBuffer.COLORSPACE_UNKNOWN) {
+      outputBuffer.colorspace = colorspaceOf(inputBuffer.format);
+    }
+    outputBuffer.format = inputBuffer.format;
     return null;
+  }
+
+  /** The container's colorspace, for a bitstream that doesn't give one. */
+  private static int colorspaceOf(@Nullable Format format) {
+    @Nullable ColorInfo colorInfo = format != null ? format.colorInfo : null;
+    if (colorInfo == null) {
+      return VideoDecoderOutputBuffer.COLORSPACE_UNKNOWN;
+    }
+    switch (colorInfo.colorSpace) {
+      case C.COLOR_SPACE_BT709:
+        return VideoDecoderOutputBuffer.COLORSPACE_BT709;
+      case C.COLOR_SPACE_BT601:
+        return VideoDecoderOutputBuffer.COLORSPACE_BT601;
+      case C.COLOR_SPACE_BT2020:
+        return VideoDecoderOutputBuffer.COLORSPACE_BT2020;
+      default:
+        return VideoDecoderOutputBuffer.COLORSPACE_UNKNOWN;
+    }
   }
 
   @Override
@@ -146,25 +174,11 @@ public final class Vp9AlphaDecoder
   /**
    * Sets the output mode for frames rendered by the decoder.
    *
-   * @param outputMode The output mode. One of {@link C#VIDEO_OUTPUT_MODE_NONE}, {@link
-   *     C#VIDEO_OUTPUT_MODE_YUV} and {@link C#VIDEO_OUTPUT_MODE_SURFACE_YUV}.
+   * @param outputMode The output mode. Frames are only copied out in {@link
+   *     C#VIDEO_OUTPUT_MODE_YUV}, the mode a {@link Vp9AlphaTextureView} output sets.
    */
   public void setOutputMode(@C.VideoOutputMode int outputMode) {
     this.outputMode = outputMode;
-  }
-
-  /**
-   * Renders the outputBuffer to the surface using ANativeWindow. Used with OUTPUT_MODE_SURFACE_YUV.
-   *
-   * <p>Note: For alpha rendering, prefer using {@link Vp9AlphaTextureView} which handles YUVA
-   * conversion via GL shaders.
-   */
-  public void renderToSurface(VideoDecoderOutputBufferYuva outputBuffer, Surface surface)
-      throws Vp9AlphaDecoderException {
-    int result = nativeRenderFrame(decoderContext, surface, outputBuffer);
-    if (result < 0) {
-      throw new Vp9AlphaDecoderException("Buffer render failed.");
-    }
   }
 
   // Native methods
@@ -175,22 +189,25 @@ public final class Vp9AlphaDecoder
   /** Close and free the decoder context. */
   private native void nativeClose(long context);
 
-  /** Decode an input packet. Returns 0 on success, negative on error. */
-  private native long nativeDecode(long context, ByteBuffer encoded, int length);
+  /** Drops the frames the decoder holds, after a seek. */
+  private native void nativeFlush(long context);
 
   /**
-   * Get the decoded frame into the output buffer.
+   * Decodes a packet and takes the frame it produces, if any.
    *
-   * @return 0 on success with frame available, 1 if no frame (buffering), negative on error.
+   * @param alphaData The alpha frame's bytes, or null for a packet without one.
+   * @return 0 with a frame ready for {@link #nativeCopyFrame}, 1 for none, -1 on error.
    */
-  private native int nativeGetFrame(long context, VideoDecoderOutputBufferYuva outputBuffer);
+  private native int nativeDecode(
+      long context,
+      ByteBuffer encoded,
+      int length,
+      @Nullable byte[] alphaData,
+      int alphaOffset,
+      int alphaLength);
 
-  /** Render a frame to a Surface via ANativeWindow. Returns 0 on success. */
-  private native int nativeRenderFrame(
-      long context, Surface surface, VideoDecoderOutputBufferYuva outputBuffer);
-
-  /** Release a frame (decrements reference count). */
-  private native void nativeReleaseFrame(long context, VideoDecoderOutputBufferYuva outputBuffer);
+  /** Copies the last decoded frame into the output buffer. Returns 0 on success, -1 on error. */
+  private native int nativeCopyFrame(long context, VideoDecoderOutputBufferYuva outputBuffer);
 
   /** Get the last error message. */
   private native String nativeGetErrorMessage(long context);

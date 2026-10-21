@@ -39,6 +39,12 @@ public class VideoDecoderOutputBufferYuva extends VideoDecoderOutputBuffer {
   public boolean hasAlpha;
 
   /**
+   * Whether Y, U and V use the full 0-255 range rather than the limited (16-235) one. Alpha is
+   * always full range.
+   */
+  public boolean fullRange;
+
+  /**
    * Creates VideoDecoderOutputBufferYuva.
    *
    * @param owner Buffer owner.

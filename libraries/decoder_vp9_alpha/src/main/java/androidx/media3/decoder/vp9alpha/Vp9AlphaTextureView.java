@@ -15,6 +15,8 @@
  */
 package androidx.media3.decoder.vp9alpha;
 
+import static androidx.media3.common.util.Assertions.checkNotNull;
+
 import android.content.Context;
 import android.graphics.SurfaceTexture;
 import android.opengl.EGL14;
@@ -33,8 +35,10 @@ import androidx.media3.exoplayer.video.VideoDecoderOutputBufferRenderer;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -72,18 +76,16 @@ public class Vp9AlphaTextureView extends TextureView
           + "uniform sampler2D uTexture;\n"
           + "uniform sampler2D vTexture;\n"
           + "uniform sampler2D aTexture;\n"
+          + "uniform mat3 yuvToRgb;\n"
+          + "uniform vec3 yuvOffset;\n"
           + "void main() {\n"
-          // Sample YUV values (Y: 16-235, UV: 16-240 range)
-          + "    float y = texture2D(yTexture, vTexCoord).r;\n"
-          + "    float u = texture2D(uTexture, vTexCoord).r - 0.5;\n"
-          + "    float v = texture2D(vTexture, vTexCoord).r - 0.5;\n"
+          + "    vec3 yuv = vec3(texture2D(yTexture, vTexCoord).r,\n"
+          + "                    texture2D(uTexture, vTexCoord).r,\n"
+          + "                    texture2D(vTexture, vTexCoord).r) - yuvOffset;\n"
           + "    float a = texture2D(aTexture, vTexCoord).r;\n"
-          // BT.601 YUV to RGB conversion
-          + "    float r = clamp(y + 1.402 * v, 0.0, 1.0);\n"
-          + "    float g = clamp(y - 0.344136 * u - 0.714136 * v, 0.0, 1.0);\n"
-          + "    float b = clamp(y + 1.772 * u, 0.0, 1.0);\n"
+          + "    vec3 rgb = clamp(yuvToRgb * yuv, 0.0, 1.0);\n"
           // Output premultiplied alpha (r*a, g*a, b*a, a)
-          + "    gl_FragColor = vec4(r * a, g * a, b * a, a);\n"
+          + "    gl_FragColor = vec4(rgb * a, a);\n"
           + "}\n";
 
   // EGL resources (managed on render thread)
@@ -103,20 +105,44 @@ public class Vp9AlphaTextureView extends TextureView
   private final AtomicBoolean surfaceAvailable = new AtomicBoolean(false);
   private int surfaceWidth, surfaceHeight;
 
-  // Frame data (protected by lock)
-  private final Object frameDataLock = new Object();
+  // Frames are copied out of the decoder's buffers into these, which are reused. The decoder
+  // thread fills a free one and swaps it in as pending; the render thread uploads the pending one
+  // and keeps it as the shown frame, to draw again after a resize or a new surface.
   private final AtomicReference<FrameData> pendingFrame = new AtomicReference<>();
+  private final ConcurrentLinkedQueue<FrameData> freeFrames = new ConcurrentLinkedQueue<>();
+  @Nullable private FrameData shownFrame; // render thread only
+  private boolean texturesStale = true; // render thread only
 
   // Render thread
   private ExecutorService renderThread;
   private final AtomicBoolean renderPending = new AtomicBoolean(false);
   private volatile boolean released = false;
 
-  /** Holds YUVA frame data for rendering. */
+  /** Holds YUVA frame data for rendering, packed: each row is exactly the plane's width. */
   private static class FrameData {
-    ByteBuffer y, u, v, a;
+    @Nullable ByteBuffer y, u, v, a;
     int width, height;
-    int yStride, uvStride, aStride;
+    int colorspace;
+    boolean fullRange;
+
+    void setSize(int width, int height) {
+      this.width = width;
+      this.height = height;
+      int uvSize = ((width + 1) / 2) * ((height + 1) / 2);
+      y = ensureCapacity(y, width * height);
+      u = ensureCapacity(u, uvSize);
+      v = ensureCapacity(v, uvSize);
+      a = ensureCapacity(a, width * height);
+    }
+
+    private static ByteBuffer ensureCapacity(@Nullable ByteBuffer buffer, int size) {
+      if (buffer == null || buffer.capacity() < size) {
+        buffer = ByteBuffer.allocateDirect(size);
+      }
+      buffer.clear();
+      buffer.limit(size);
+      return buffer;
+    }
   }
 
   public Vp9AlphaTextureView(Context context) {
@@ -161,15 +187,15 @@ public class Vp9AlphaTextureView extends TextureView
   }
 
   /**
-   * Sets a YUVA output buffer to be rendered.
+   * Sets a YUVA output buffer to be rendered. The planes are copied, so the buffer can be released
+   * once this returns.
    *
    * @param outputBuffer The YUVA output buffer from the decoder.
    */
   public void setOutputBufferYuva(VideoDecoderOutputBufferYuva outputBuffer) {
-    if (released || !surfaceAvailable.get()) {
+    if (released) {
       return;
     }
-
     if (outputBuffer.yuvPlanes == null
         || outputBuffer.yuvPlanes.length < 3
         || outputBuffer.alphaPlane == null) {
@@ -177,22 +203,11 @@ public class Vp9AlphaTextureView extends TextureView
       return;
     }
 
-    FrameData frame = new FrameData();
-    frame.width = outputBuffer.width;
-    frame.height = outputBuffer.height;
-    frame.yStride = outputBuffer.yuvStrides != null ? outputBuffer.yuvStrides[0] : outputBuffer.width;
-    frame.uvStride =
-        outputBuffer.yuvStrides != null ? outputBuffer.yuvStrides[1] : outputBuffer.width / 2;
-    frame.aStride = outputBuffer.alphaStride;
-
-    // Copy plane data (direct ByteBuffers from JNI may be invalidated)
-    frame.y = copyBuffer(outputBuffer.yuvPlanes[0]);
-    frame.u = copyBuffer(outputBuffer.yuvPlanes[1]);
-    frame.v = copyBuffer(outputBuffer.yuvPlanes[2]);
-    frame.a = copyBuffer(outputBuffer.alphaPlane);
-
-    pendingFrame.set(frame);
-    requestRender();
+    FrameData frame = takeFreeFrame(outputBuffer);
+    frame.fullRange = outputBuffer.fullRange;
+    copyPlanes(outputBuffer, frame);
+    copyPlane(outputBuffer.alphaPlane, outputBuffer.alphaStride, frame.a, frame.width, frame.height);
+    queueFrame(frame);
   }
 
   /**
@@ -202,55 +217,87 @@ public class Vp9AlphaTextureView extends TextureView
    * @param outputBuffer The YUV output buffer from the decoder.
    */
   private void setOutputBufferYuv(VideoDecoderOutputBuffer outputBuffer) {
-    if (released || !surfaceAvailable.get()) {
+    if (released) {
       return;
     }
-
     if (outputBuffer.yuvPlanes == null || outputBuffer.yuvPlanes.length < 3) {
       Log.w(TAG, "Output buffer missing YUV plane data");
       return;
     }
 
-    FrameData frame = new FrameData();
-    frame.width = outputBuffer.width;
-    frame.height = outputBuffer.height;
-    frame.yStride = outputBuffer.yuvStrides != null ? outputBuffer.yuvStrides[0] : outputBuffer.width;
-    frame.uvStride =
-        outputBuffer.yuvStrides != null ? outputBuffer.yuvStrides[1] : outputBuffer.width / 2;
-    frame.aStride = outputBuffer.width;
-
-    // Copy YUV plane data
-    frame.y = copyBuffer(outputBuffer.yuvPlanes[0]);
-    frame.u = copyBuffer(outputBuffer.yuvPlanes[1]);
-    frame.v = copyBuffer(outputBuffer.yuvPlanes[2]);
-
-    // Create fully opaque alpha plane
-    int alphaSize = frame.aStride * outputBuffer.height;
-    frame.a = ByteBuffer.allocateDirect(alphaSize);
-    for (int i = 0; i < alphaSize; i++) {
-      frame.a.put((byte) 255);
+    FrameData frame = takeFreeFrame(outputBuffer);
+    frame.fullRange = false;
+    copyPlanes(outputBuffer, frame);
+    ByteBuffer alpha = checkNotNull(frame.a);
+    for (int i = 0; i < alpha.limit(); i++) {
+      alpha.put(i, (byte) 255);
     }
-    frame.a.rewind();
-
-    pendingFrame.set(frame);
-    requestRender();
+    queueFrame(frame);
   }
 
-  private ByteBuffer copyBuffer(ByteBuffer src) {
-    if (src == null) {
-      return null;
+  private FrameData takeFreeFrame(VideoDecoderOutputBuffer outputBuffer) {
+    @Nullable FrameData frame = freeFrames.poll();
+    if (frame == null) {
+      frame = new FrameData();
     }
-    src.rewind();
-    int size = src.remaining();
-    ByteBuffer dst = ByteBuffer.allocateDirect(size);
-    dst.put(src);
-    dst.rewind();
-    return dst;
+    frame.setSize(outputBuffer.width, outputBuffer.height);
+    frame.colorspace = outputBuffer.colorspace;
+    return frame;
+  }
+
+  private static void copyPlanes(VideoDecoderOutputBuffer outputBuffer, FrameData frame) {
+    ByteBuffer[] planes = checkNotNull(outputBuffer.yuvPlanes);
+    int[] strides = outputBuffer.yuvStrides;
+    int yStride = strides != null ? strides[0] : frame.width;
+    int uvStride = strides != null ? strides[1] : (frame.width + 1) / 2;
+    int uvWidth = (frame.width + 1) / 2;
+    int uvHeight = (frame.height + 1) / 2;
+    copyPlane(planes[0], yStride, frame.y, frame.width, frame.height);
+    copyPlane(planes[1], uvStride, frame.u, uvWidth, uvHeight);
+    copyPlane(planes[2], uvStride, frame.v, uvWidth, uvHeight);
+  }
+
+  private static void copyPlane(
+      ByteBuffer src, int srcStride, @Nullable ByteBuffer dst, int width, int height) {
+    ByteBuffer out = checkNotNull(dst);
+    ByteBuffer in = src.duplicate();
+    if (srcStride == width) {
+      in.position(0).limit(width * height);
+      out.position(0);
+      out.put(in);
+    } else {
+      for (int row = 0; row < height; row++) {
+        in.limit(row * srcStride + width).position(row * srcStride);
+        out.position(row * width);
+        out.put(in);
+      }
+    }
+    out.position(0);
+  }
+
+  private void queueFrame(FrameData frame) {
+    @Nullable FrameData dropped = pendingFrame.getAndSet(frame);
+    if (dropped != null) {
+      freeFrames.offer(dropped);
+    }
+    requestRender();
   }
 
   private void requestRender() {
     if (renderPending.compareAndSet(false, true)) {
-      renderThread.execute(this::doRender);
+      if (!runOnRenderThread(this::doRender)) {
+        renderPending.set(false);
+      }
+    }
+  }
+
+  /** Returns false if the view has been released, which stops the render thread. */
+  private boolean runOnRenderThread(Runnable task) {
+    try {
+      renderThread.execute(task);
+      return true;
+    } catch (RejectedExecutionException e) {
+      return false;
     }
   }
 
@@ -271,7 +318,11 @@ public class Vp9AlphaTextureView extends TextureView
     this.surfaceHeight = height;
     surfaceAvailable.set(true);
 
-    renderThread.execute(this::initEGL);
+    runOnRenderThread(
+        () -> {
+          initEGL();
+          doRender();
+        });
   }
 
   @Override
@@ -280,11 +331,12 @@ public class Vp9AlphaTextureView extends TextureView
     this.surfaceWidth = width;
     this.surfaceHeight = height;
 
-    renderThread.execute(
+    runOnRenderThread(
         () -> {
           if (eglSurface != null && eglContext != null) {
             makeCurrent();
             GLES20.glViewport(0, 0, width, height);
+            doRender();
           }
         });
   }
@@ -295,7 +347,7 @@ public class Vp9AlphaTextureView extends TextureView
     surfaceAvailable.set(false);
     this.surfaceTexture = null;
 
-    renderThread.execute(this::destroyEGL);
+    runOnRenderThread(this::destroyEGL);
 
     return true;
   }
@@ -388,6 +440,7 @@ public class Vp9AlphaTextureView extends TextureView
     programId = 0;
     textures = new int[4];
     currentWidth = currentHeight = 0;
+    texturesStale = true;
   }
 
   private void makeCurrent() {
@@ -447,81 +500,28 @@ public class Vp9AlphaTextureView extends TextureView
       return;
     }
 
+    @Nullable FrameData next = pendingFrame.getAndSet(null);
+    if (next != null) {
+      if (shownFrame != null) {
+        freeFrames.offer(shownFrame);
+      }
+      shownFrame = next;
+      texturesStale = true;
+    }
+
     try {
       makeCurrent();
       GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
 
-      FrameData frame = pendingFrame.getAndSet(null);
-      if (frame == null || frame.y == null || frame.u == null || frame.v == null || frame.a == null) {
+      FrameData frame = shownFrame;
+      if (frame == null) {
         EGL14.eglSwapBuffers(eglDisplay, eglSurface);
         return;
       }
-
-      int width = frame.width;
-      int height = frame.height;
-
-      GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
-
-      // Y texture
-      GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
-      GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[0]);
-      if (currentWidth != width || currentHeight != height) {
-        GLES20.glTexImage2D(
-            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
-            width, height, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, frame.y);
-        setupTexture();
-      } else {
-        GLES20.glTexSubImage2D(
-            GLES20.GL_TEXTURE_2D, 0, 0, 0, width, height,
-            GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, frame.y);
+      if (texturesStale) {
+        uploadTextures(frame);
+        texturesStale = false;
       }
-
-      // U texture
-      int uvWidth = width / 2;
-      int uvHeight = height / 2;
-      GLES20.glActiveTexture(GLES20.GL_TEXTURE1);
-      GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[1]);
-      if (currentWidth != width || currentHeight != height) {
-        GLES20.glTexImage2D(
-            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
-            uvWidth, uvHeight, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, frame.u);
-        setupTexture();
-      } else {
-        GLES20.glTexSubImage2D(
-            GLES20.GL_TEXTURE_2D, 0, 0, 0, uvWidth, uvHeight,
-            GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, frame.u);
-      }
-
-      // V texture
-      GLES20.glActiveTexture(GLES20.GL_TEXTURE2);
-      GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[2]);
-      if (currentWidth != width || currentHeight != height) {
-        GLES20.glTexImage2D(
-            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
-            uvWidth, uvHeight, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, frame.v);
-        setupTexture();
-      } else {
-        GLES20.glTexSubImage2D(
-            GLES20.GL_TEXTURE_2D, 0, 0, 0, uvWidth, uvHeight,
-            GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, frame.v);
-      }
-
-      // A (alpha) texture
-      GLES20.glActiveTexture(GLES20.GL_TEXTURE3);
-      GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[3]);
-      if (currentWidth != width || currentHeight != height) {
-        GLES20.glTexImage2D(
-            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
-            width, height, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, frame.a);
-        setupTexture();
-      } else {
-        GLES20.glTexSubImage2D(
-            GLES20.GL_TEXTURE_2D, 0, 0, 0, width, height,
-            GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, frame.a);
-      }
-
-      currentWidth = width;
-      currentHeight = height;
 
       // Draw
       GLES20.glUseProgram(programId);
@@ -541,6 +541,17 @@ public class Vp9AlphaTextureView extends TextureView
       GLES20.glUniform1i(GLES20.glGetUniformLocation(programId, "uTexture"), 1);
       GLES20.glUniform1i(GLES20.glGetUniformLocation(programId, "vTexture"), 2);
       GLES20.glUniform1i(GLES20.glGetUniformLocation(programId, "aTexture"), 3);
+      GLES20.glUniformMatrix3fv(
+          GLES20.glGetUniformLocation(programId, "yuvToRgb"),
+          1,
+          false,
+          yuvToRgb(frame.colorspace, frame.fullRange),
+          0);
+      GLES20.glUniform3fv(
+          GLES20.glGetUniformLocation(programId, "yuvOffset"),
+          1,
+          frame.fullRange ? FULL_RANGE_OFFSET : LIMITED_RANGE_OFFSET,
+          0);
 
       GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
 
@@ -550,6 +561,77 @@ public class Vp9AlphaTextureView extends TextureView
       Log.w(TAG, "Render exception: " + e.getMessage());
     }
   }
+
+  private void uploadTextures(FrameData frame) {
+    int width = frame.width;
+    int height = frame.height;
+    int uvWidth = (width + 1) / 2;
+    int uvHeight = (height + 1) / 2;
+    boolean resized = currentWidth != width || currentHeight != height;
+
+    GLES20.glPixelStorei(GLES20.GL_UNPACK_ALIGNMENT, 1);
+    uploadPlane(0, frame.y, width, height, resized);
+    uploadPlane(1, frame.u, uvWidth, uvHeight, resized);
+    uploadPlane(2, frame.v, uvWidth, uvHeight, resized);
+    uploadPlane(3, frame.a, width, height, resized);
+
+    currentWidth = width;
+    currentHeight = height;
+  }
+
+  private void uploadPlane(
+      int unit, @Nullable ByteBuffer data, int width, int height, boolean resized) {
+    GLES20.glActiveTexture(GLES20.GL_TEXTURE0 + unit);
+    GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textures[unit]);
+    if (resized) {
+      GLES20.glTexImage2D(
+          GLES20.GL_TEXTURE_2D, 0, GLES20.GL_LUMINANCE,
+          width, height, 0, GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, data);
+      setupTexture();
+    } else {
+      GLES20.glTexSubImage2D(
+          GLES20.GL_TEXTURE_2D, 0, 0, 0, width, height,
+          GLES20.GL_LUMINANCE, GLES20.GL_UNSIGNED_BYTE, data);
+    }
+  }
+
+  /**
+   * The column-major YUV to RGB matrix for a colorspace (BT.601 when unknown), scaled for the
+   * range. It applies after {@link #FULL_RANGE_OFFSET} or {@link #LIMITED_RANGE_OFFSET}.
+   */
+  private static float[] yuvToRgb(int colorspace, boolean fullRange) {
+    float kr;
+    float kb;
+    switch (colorspace) {
+      case VideoDecoderOutputBuffer.COLORSPACE_BT709:
+        kr = 0.2126f;
+        kb = 0.0722f;
+        break;
+      case VideoDecoderOutputBuffer.COLORSPACE_BT2020:
+        kr = 0.2627f;
+        kb = 0.0593f;
+        break;
+      default:
+        kr = 0.299f;
+        kb = 0.114f;
+        break;
+    }
+    float kg = 1f - kr - kb;
+    float ys = fullRange ? 1f : 255f / 219f;
+    float cs = fullRange ? 1f : 255f / 224f;
+    float rv = 2f * (1f - kr) * cs;
+    float bu = 2f * (1f - kb) * cs;
+    float gu = -bu * kb / kg;
+    float gv = -rv * kr / kg;
+    return new float[] {
+      ys, ys, ys, // Y column
+      0f, gu, bu, // U column
+      rv, gv, 0f // V column
+    };
+  }
+
+  private static final float[] FULL_RANGE_OFFSET = {0f, 128f / 255f, 128f / 255f};
+  private static final float[] LIMITED_RANGE_OFFSET = {16f / 255f, 128f / 255f, 128f / 255f};
 
   private void setupTexture() {
     GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR);
