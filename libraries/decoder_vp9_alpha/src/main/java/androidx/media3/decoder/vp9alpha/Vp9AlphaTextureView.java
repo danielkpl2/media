@@ -39,6 +39,7 @@ import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -113,8 +114,8 @@ public class Vp9AlphaTextureView extends TextureView
   @Nullable private FrameData shownFrame; // render thread only
   private boolean texturesStale = true; // render thread only
 
-  // Render thread
-  private ExecutorService renderThread;
+  // Render thread, replaced when the view is attached again
+  private volatile ExecutorService renderThread;
   private final AtomicBoolean renderPending = new AtomicBoolean(false);
   private volatile boolean released = false;
 
@@ -158,13 +159,16 @@ public class Vp9AlphaTextureView extends TextureView
   private void init() {
     setSurfaceTextureListener(this);
     setOpaque(false); // Enable transparency
-    renderThread =
-        Executors.newSingleThreadExecutor(
-            r -> {
-              Thread t = new Thread(r, "Vp9AlphaGLRender");
-              t.setPriority(Thread.MAX_PRIORITY);
-              return t;
-            });
+    renderThread = createRenderThread();
+  }
+
+  private static ExecutorService createRenderThread() {
+    return Executors.newSingleThreadExecutor(
+        r -> {
+          Thread t = new Thread(r, "Vp9AlphaGLRender");
+          t.setPriority(Thread.MAX_PRIORITY);
+          return t;
+        });
   }
 
   /**
@@ -301,11 +305,14 @@ public class Vp9AlphaTextureView extends TextureView
     }
   }
 
+  /**
+   * Stops rendering for good. Leaving the window only pauses it, as a parent reordering its
+   * children (React Native does for a zIndex change) detaches and attaches the view again.
+   */
   public void release() {
     released = true;
-    if (renderThread != null && !renderThread.isShutdown()) {
-      renderThread.shutdown();
-    }
+    runOnRenderThread(this::destroyEGL);
+    renderThread.shutdown();
   }
 
   // TextureView.SurfaceTextureListener implementation
@@ -641,8 +648,33 @@ public class Vp9AlphaTextureView extends TextureView
   }
 
   @Override
+  protected void onAttachedToWindow() {
+    super.onAttachedToWindow();
+    if (!released && renderThread.isShutdown()) {
+      // The GL state is the render thread's: the new one starts once the old one has freed it
+      ExecutorService previous = renderThread;
+      renderThread = createRenderThread();
+      runOnRenderThread(() -> awaitTermination(previous));
+    }
+  }
+
+  /**
+   * Frees the GL resources and the render thread, keeping the last frame. Frames that arrive
+   * while detached replace it, and a new surface draws it when the view is attached again.
+   */
+  @Override
   protected void onDetachedFromWindow() {
     super.onDetachedFromWindow();
-    release();
+    surfaceAvailable.set(false);
+    runOnRenderThread(this::destroyEGL);
+    renderThread.shutdown();
+  }
+
+  private static void awaitTermination(ExecutorService executor) {
+    try {
+      executor.awaitTermination(1, TimeUnit.SECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
   }
 }
